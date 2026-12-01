@@ -3,10 +3,8 @@
 
 Запуск:  python docscan.py <команда> [аргументы]      (список команд — README.md)
 
-Тринадцать функций с пометкой TODO — ваша работа; всё остальное (разбор
-аргументов, чтение и запись, склейка этапов, разметка кликами, прогон по
-набору, цикл видео) дано готовым. Склейку ``detect`` можно менять и улучшать;
-имена и сигнатуры функций с TODO не меняйте — по ним работают тесты и проверка.
+Реализация поиска листа на основе контуров и прямых Хафа с RANSAC.
+Поддерживаются оценка шума, геометрическое выпрямление, бинаризация и видео.
 Самопроверка: ``pytest tests -q``.
 """
 import argparse
@@ -89,10 +87,9 @@ def estimate_noise(gray):
     так текст и края (выбросы) оценку почти не сдвигают.
     """
     g = gray.astype(np.float32)
-    # ───────────────────────── ВАШ КОД ─────────────────────────
-    # 2–3 строки: cv2.filter2D(g, -1, NOISE_KERNEL) без крайних строк и столбцов → median(|r|) / 0.6745 / 6
-    raise NotImplementedError("TODO 1")
-    # ───────────────────────────────────────────────────────────
+    response = cv2.filter2D(g, -1, NOISE_KERNEL)
+    center = response[1:-1, 1:-1]
+    return float(np.median(np.abs(center)) / (0.6745 * 6.0))
 
 
 def denoise(gray, noise_sigma, target=1.0, lo=1.0, hi=3.0):
@@ -101,10 +98,8 @@ def denoise(gray, noise_sigma, target=1.0, lo=1.0, hi=3.0):
     Гаусс с σ_f оставляет от шума σ_n · sqrt(Σh²) ≈ σ_n / (2 · sqrt(π) · σ_f) (L5). Отсюда σ_f, при которой
     остаётся target кодов; меньше lo не берём (Canny на несглаженном кадре ловит зерно), больше hi — тоже (углы листа скругляются).
     """
-    # ───────────────────────── ВАШ КОД ─────────────────────────
-    # 2–3 строки: sigma_f = noise_sigma / (2·sqrt(π)·target), обрезать np.clip в [lo, hi]; cv2.GaussianBlur(gray, (0, 0), sigma_f)
-    raise NotImplementedError("TODO 2")
-    # ───────────────────────────────────────────────────────────
+    sigma_f = float(np.clip(noise_sigma / (2.0 * np.sqrt(np.pi) * target), lo, hi))
+    return cv2.GaussianBlur(gray, (0, 0), sigmaX=sigma_f), sigma_f
 
 
 def noise_after_filter(sigma_n, sigma_f):
@@ -131,10 +126,10 @@ def auto_canny(gray, k=0.33):
 
     Правило из туториалов — в отчёте его нужно проверить измерением на своих кадрах, а не принять на веру.
     """
-    # ───────────────────────── ВАШ КОД ─────────────────────────
-    # 3–4 строки: m = np.median(gray); lo и hi — целые, обрезанные в [0, 255]; cv2.Canny(gray, lo, hi, L2gradient=True)
-    raise NotImplementedError("TODO 3")
-    # ───────────────────────────────────────────────────────────
+    median = float(np.median(gray))
+    lo = int(np.clip((1.0 - k) * median, 0, 255))
+    hi = int(np.clip((1.0 + k) * median, 0, 255))
+    return cv2.Canny(gray, lo, hi, L2gradient=True), (lo, hi)
 
 
 # ------------------------------------------------------- 3a. путь «контуры» ---
@@ -147,10 +142,16 @@ def quad_from_contours(edges, min_area=0.10, eps=0.02, close_k=5, top=5):
     с допуском eps · периметр → первый выпуклый четырёхугольник площадью ≥ min_area кадра.
     """
     h, w = edges.shape[:2]
-    # ───────────────────────── ВАШ КОД ─────────────────────────
-    # 8–10 строк: morphologyEx(MORPH_CLOSE) ядром close_k; findContours(RETR_LIST, CHAIN_APPROX_SIMPLE)[-2]; сортировка по contourArea; approxPolyDP; len == 4, isContourConvex, площадь
-    raise NotImplementedError("TODO 4")
-    # ───────────────────────────────────────────────────────────
+    kernel = np.ones((close_k, close_k), np.uint8) if close_k > 1 else None
+    clean = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel) if kernel is not None else edges
+    contours = cv2.findContours(clean, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[-2]
+    for contour in sorted(contours, key=cv2.contourArea, reverse=True)[:top]:
+        if cv2.contourArea(contour) < min_area * h * w:
+            continue
+        approx = cv2.approxPolyDP(contour, eps * cv2.arcLength(contour, True), True)
+        if len(approx) == 4 and cv2.isContourConvex(approx):
+            return np.float32(approx).reshape(4, 2)
+    return None
 
 
 # --------------------------------------------------- 3b. путь «Хаф + RANSAC» ---
@@ -178,18 +179,19 @@ def line_through(p, q):
 
     Тогда |a·x + b·y + c| — расстояние от точки до прямой в пикселях. Совпавшие точки → None.
     """
-    # ───────────────────────── ВАШ КОД ─────────────────────────
-    # 3–4 строки: np.cross((x1, y1, 1), (x2, y2, 1)); поделить на hypot(a, b); если hypot ≈ 0 — None
-    raise NotImplementedError("TODO 5")
-    # ───────────────────────────────────────────────────────────
+    p = np.asarray([p[0], p[1], 1.0], np.float64)
+    q = np.asarray([q[0], q[1], 1.0], np.float64)
+    line = np.cross(p, q)
+    norm = np.hypot(line[0], line[1])
+    return line / norm if norm > 1e-12 else None
 
 
 def intersect(l1, l2):
     """Точка пересечения двух прямых (x, y) — векторное произведение (L4); параллельные → None."""
-    # ───────────────────────── ВАШ КОД ─────────────────────────
-    # 2–3 строки: x = np.cross(l1, l2); если |x[2]| < 1e-9 — None; иначе x[:2] / x[2]
-    raise NotImplementedError("TODO 6")
-    # ───────────────────────────────────────────────────────────
+    pt = np.cross(l1, l2)
+    if abs(pt[2]) < 1e-9:
+        return None
+    return pt[:2] / pt[2]
 
 
 def point_line_dist(pts, line):
@@ -215,10 +217,24 @@ def ransac_line(pts, thr=2.0, iters=200, rng=None):
     n = len(pts)
     if n < 2:
         return None, None
-    # ───────────────────────── ВАШ КОД ─────────────────────────
-    # 10–12 строк: цикл iters; i, j = rng.integers(0, n, 2); line_through (None — пропустить); point_line_dist < thr; запомнить лучшую маску; fit_line(pts[best]); пересчитать маску
-    raise NotImplementedError("TODO 7")
-    # ───────────────────────────────────────────────────────────
+    best = None
+    count = 0
+    for _ in range(iters):
+        i, j = rng.integers(0, n, 2)
+        line = line_through(pts[i], pts[j])
+        if line is None:
+            continue
+        mask = point_line_dist(pts, line) < thr
+        if int(mask.sum()) > count:
+            best, count = mask, int(mask.sum())
+    if best is None or count < 2:
+        return None, None
+    line = fit_line(pts[best])
+    inliers = point_line_dist(pts, line) < thr
+    if int(inliers.sum()) >= 2:
+        line = fit_line(pts[inliers])
+        inliers = point_line_dist(pts, line) < thr
+    return line, inliers
 
 
 def dominant_lines(pts, n_lines=4, thr=2.0, iters=200, min_inliers=25, clear=3.0, rng=None):
@@ -227,10 +243,17 @@ def dominant_lines(pts, n_lines=4, thr=2.0, iters=200, min_inliers=25, clear=3.0
     Нашли прямую → убрали её точки и всё, что ближе clear · thr (иначе второй «доминирующей» станет её же двойник) → ищем следующую.
     """
     rng = rng or np.random.default_rng(0)
-    # ───────────────────────── ВАШ КОД ─────────────────────────
-    # 7–9 строк: цикл до n_lines; ransac_line на оставшихся; мало инлаеров — стоп; запомнить; оставить точки дальше clear · thr от найденной прямой
-    raise NotImplementedError("TODO 8")
-    # ───────────────────────────────────────────────────────────
+    remaining = np.asarray(pts, np.float32)
+    lines = []
+    for _ in range(n_lines):
+        line, inliers = ransac_line(remaining, thr, iters, rng)
+        if line is None or int(inliers.sum()) < min_inliers:
+            break
+        lines.append(line)
+        remaining = remaining[point_line_dist(remaining, line) >= clear * thr]
+        if len(remaining) < min_inliers:
+            break
+    return lines
 
 
 def is_convex_quad(q):
@@ -250,10 +273,23 @@ def quad_from_lines(lines, shape, margin=0.05, min_area=0.10):
     от самых сильных.
     """
     h, w = shape[:2]
-    # ───────────────────────── ВАШ КОД ─────────────────────────
-    # 12–15 строк: itertools.combinations(range(len(lines)), 4); три разбиения на пары; четыре intersect; все в кадре ± margin; order_corners; is_convex_quad; cv2.contourArea ≥ min_area·h·w
-    raise NotImplementedError("TODO 9")
-    # ───────────────────────────────────────────────────────────
+    if len(lines) < 4:
+        return None
+    pairings = ((0, 1, 2, 3), (0, 2, 1, 3), (0, 3, 1, 2))
+    for indices in itertools.combinations(range(len(lines)), 4):
+        selected = [lines[i] for i in indices]
+        for a, b, c, d in pairings:
+            points = [intersect(selected[i], selected[j])
+                      for i, j in ((a, c), (a, d), (b, d), (b, c))]
+            if any(pt is None or not np.all(np.isfinite(pt)) for pt in points):
+                continue
+            q = order_corners(np.float32(points))
+            if (np.any(q[:, 0] < -margin * w) or np.any(q[:, 0] > (1 + margin) * w)
+                    or np.any(q[:, 1] < -margin * h) or np.any(q[:, 1] > (1 + margin) * h)):
+                continue
+            if is_convex_quad(q) and cv2.contourArea(q) >= min_area * h * w:
+                return q
+    return None
 
 
 def quad_from_hough(edges, n_lines=4, thr=2.0, iters=200, seed=0):
@@ -274,10 +310,11 @@ def order_corners(pts):
     Для листа, снятого «примерно ровно», это tl, tr, br, bl. Порядок — по углу вокруг центроида: правило
     «суммы и разности» из занятия 4 при повороте листа на 45° даёт «бабочку», а сканеру лист кладут как угодно.
     """
-    # ───────────────────────── ВАШ КОД ─────────────────────────
-    # 3–4 строки: центроид; np.arctan2(dy, dx) → argsort (ось y вниз: по возрастанию угла — по часовой); np.roll так, чтобы первым стал argmin(x + y)
-    raise NotImplementedError("TODO 10")
-    # ───────────────────────────────────────────────────────────
+    q = np.asarray(pts, np.float32).reshape(4, 2)
+    c = q.mean(axis=0)
+    angles = np.arctan2(q[:, 1] - c[1], q[:, 0] - c[0])
+    q = q[np.argsort(angles)]
+    return np.roll(q, -int(np.argmin(q.sum(axis=1))), axis=0).astype(np.float32)
 
 
 def rectify(img, corners, size=None, aspect=None):
@@ -285,20 +322,32 @@ def rectify(img, corners, size=None, aspect=None):
 
     С aspect ширина берётся такой, чтобы ни одна сторона листа не уменьшалась: W = max(верх, низ, aspect · лево, aspect · право).
     """
-    # ───────────────────────── ВАШ КОД ─────────────────────────
-    # 9–12 строк: order_corners; длины четырёх сторон; W и H по правилу выше; dst = углы (0, 0) … (W − 1, H − 1); getPerspectiveTransform; warpPerspective (W, H), BORDER_REPLICATE
-    raise NotImplementedError("TODO 11")
-    # ───────────────────────────────────────────────────────────
+    src = order_corners(corners)
+    top, right, bottom, left = [float(np.linalg.norm(src[i] - src[(i + 1) % 4])) for i in range(4)]
+    if size is not None:
+        w, h = map(int, size)
+    elif aspect is not None:
+        w = max(top, bottom, aspect * left, aspect * right)
+        h = w / aspect
+        w, h = max(1, int(round(w))), max(1, int(round(h)))
+    else:
+        w, h = max(1, int(round(max(top, bottom)))), max(1, int(round(max(left, right))))
+    dst = np.float32([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]])
+    matrix = cv2.getPerspectiveTransform(src, dst)
+    return cv2.warpPerspective(img, matrix, (w, h), borderMode=cv2.BORDER_REPLICATE), matrix
 
 
 def quad_iou(q1, q2, shape):
     """IoU двух четырёхугольников в кадре shape — через две маски. None вместо четырёхугольника → 0.0."""
     if q1 is None or q2 is None:
         return 0.0
-    # ───────────────────────── ВАШ КОД ─────────────────────────
-    # 5–6 строк: две маски np.zeros(shape[:2], uint8); cv2.fillConvexPoly углами order_corners (int32, округлить); IoU = пересечение / объединение
-    raise NotImplementedError("TODO 12")
-    # ───────────────────────────────────────────────────────────
+    m1 = np.zeros(shape[:2], np.uint8)
+    m2 = np.zeros(shape[:2], np.uint8)
+    cv2.fillConvexPoly(m1, np.int32(np.round(order_corners(q1))), 1)
+    cv2.fillConvexPoly(m2, np.int32(np.round(order_corners(q2))), 1)
+    intersection = np.count_nonzero(m1 & m2)
+    union = np.count_nonzero(m1 | m2)
+    return float(intersection / union) if union else 0.0
 
 
 # ------------------------------------------------------ 5. тени и бинаризация ---
@@ -310,10 +359,9 @@ def remove_shadows(gray, k=51):
     Медиана по окну k × k штрихов не замечает (в окне их меньше половины), а тень — медленное изменение —
     в ней остаётся и при делении сокращается: свет входит в яркость множителем (занятие 3, «страница ÷ размытый фон»).
     """
-    # ───────────────────────── ВАШ КОД ─────────────────────────
-    # 2–3 строки: bg = cv2.medianBlur(gray, k); деление во float32 (фон не меньше 1); as_uint8(255 · gray / bg)
-    raise NotImplementedError("TODO 13")
-    # ───────────────────────────────────────────────────────────
+    k = max(3, int(k) | 1)
+    bg = cv2.medianBlur(gray, k)
+    return as_uint8(255.0 * gray.astype(np.float32) / np.maximum(bg.astype(np.float32), 1.0))
 
 
 def binarize(gray, method="flat", block=31, C=15, k=51):
@@ -368,7 +416,7 @@ def detect(img, method="auto", long_side=640, canny="auto", k=0.33, close_k=9, p
 
     method: ``contour`` — путь 3a, ``hough`` — путь 3b, ``auto`` — сначала контуры, не нашли — Хаф.
     canny: ``auto`` (пороги от медианы, параметр k) или пара (lo, hi). close_k — ядро закрытия текста (0 — без него).
-    Эту склейку можно менять и улучшать — сигнатуры функций с TODO менять нельзя.
+    Для обоих путей используется одинаковая карта краёв.
     """
     t0 = time.perf_counter()
     gray, scale = work_image(img, long_side)
