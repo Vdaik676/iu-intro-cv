@@ -3,4 +3,3 @@ __pycache__/
 .pytest_cache/
 .venv/
 .ipynb_checkpoints/
-# data/ и out/ в ЭТОМ репозитории коммитятся: без них проверяющий не повторит ваши числа
